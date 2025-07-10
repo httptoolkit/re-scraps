@@ -140,12 +140,13 @@ interface Target {
 
 export function getFlutterTargets(flutterVersion: string, engineVersion: string): Array<Target> {
     return [
-        {
+        ...['x64', 'x86', 'arm64', 'arm'].map(arch => ({
             flutterVersion,
             engineVersion,
             type: 'android',
-            arch: 'x64',
-            url: `${SYMBOLS_BASE_URL}/${engineVersion}/android-x64/symbols.zip`,
+            arch: arch,
+            url: `${SYMBOLS_BASE_URL}/${engineVersion}/android-${arch}/symbols.zip`,
+            subzip: 'Flutter.framework.zip',
             libPath: 'libflutter.so'
         }
         // TODO: Add more targets later

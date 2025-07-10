@@ -93,15 +93,62 @@ export async function generateSignatureForAddress(r2, symbol) {
   return pattern.replace(/(..)/g, '$1 ').trim();
 }
 
-const fridaPatternToR2Pattern = (fridaPattern: string): string =>
-  fridaPattern
-    .replace(/ /g, '')
-    .replace(/\?/g, '.');
+export async function findUniquePatternAddress(r2: R2Pipe, fridaPattern: string): Promise<number> {
+  const r2Pattern = fridaPatternToR2Pattern(fridaPattern);
+  const matches = await r2.cmdj(`/xj ${r2Pattern}`);
+  if (matches?.length > 1) {
+    throw new Error(`Pattern ${fridaPattern} matched ${matches?.length ?? 0} times.`);
+  }
+  return matches[0]?.offset;
+}
+
+export async function countPatternMatches(r2: R2Pipe, fridaPattern: string): Promise<number> {
+  const r2Pattern = fridaPatternToR2Pattern(fridaPattern);
+  const matches = await r2.cmdj(`/xj ${r2Pattern}`);
+  return Array.isArray(matches) ? matches.length : 0;
+}
+
+export function fridaPatternToR2Pattern(fridaPattern: string): string {
+  return fridaPattern.replace(/ /g, '').replace(/\?/g, '.');
+}
 
 export async function testSignature(r2: R2Pipe, fridaPattern: string): Promise<number> {
   const testMatch = await r2.cmdj(`/xj ${fridaPatternToR2Pattern(fridaPattern)}`);
   return testMatch.length;
 }
+
+export async function testSignatureWithinAnchor(r2: R2Pipe, anchorPattern: string, fridaPattern: string): Promise<number> {
+  const anchorSize = 100;
+  const anchorAddress = await findUniquePatternAddress(r2, anchorPattern);
+
+  if (!anchorAddress) return 0;
+
+  const instructions = await r2.cmdj(`pDj ${anchorSize} @ ${anchorAddress}`);
+
+  if (!Array.isArray(instructions)) return 0;
+
+  // Find all function calls in the anchor:
+  const callTargets: number[] = [];
+  for (const instr of instructions) {
+    if (
+      instr.type === 'call' ||
+      instr.type === 'ucall' ||
+      instr.type === 'bl' ||
+      instr.type === 'blx' ||
+      instr.type === 'jal'
+    ) {
+      if (typeof instr.jump === 'number') {
+        callTargets.push(instr.jump);
+      }
+    }
+  }
+
+  const r2Pattern = fridaPatternToR2Pattern(fridaPattern);
+  const unanchoredMatches = await r2.cmdj(`/xj ${r2Pattern}`);
+
+  return unanchoredMatches.filter((({ offset }) => callTargets.includes(offset))).length;
+}
+
 
 export async function loadBin(libPath: string): Promise<R2Pipe> {
   return R2Pipe.open(libPath, [
