@@ -4,6 +4,7 @@
 // for a wide range of Flutter versions very quickly. With a little extra logic we could even get a minimal set...
 
 import { R2Pipe } from 'r2pipe-promise';
+import type { Arch } from './loading.ts';
 
 export type { R2Pipe };
 
@@ -48,13 +49,28 @@ export async function getSymbols(r2: R2Pipe, symbolNames: string[]) {
   return symbolMap;
 }
 
-const PREFERRED_FINGERPRINT_BYTES = 26;
+const PREFERRED_FINGERPRINT_BYTES = {
+  "x86": 40,
+  "x64": 30,
+  "arm": 36,
+  "arm64": 28
+};
 
-export async function generateSignatureForAddress(r2, symbol) {
-  const bytesToFingerprint = Math.min(PREFERRED_FINGERPRINT_BYTES, symbol.size);
+export async function generateSignatureForAddress(r2, symbol, arch: Arch) {
+  const bytesToFingerprint = Math.min(PREFERRED_FINGERPRINT_BYTES[arch], symbol.size);
 
   const address = symbol.vaddr;
-  const instructions = await r2.cmdj(`pDj ${bytesToFingerprint} @ ${address}`);
+  await r2.cmd(`af @ ${address}`); // Analyze the function first (some required to parse it correctly)
+  let instructions = await r2.cmdj(`pDj ${bytesToFingerprint} @ ${address}`);
+
+  // Instructions have variable lengths, we might get a broken partial one, which breaks
+  // parsing (and can even break it on the _previous_ instruction) so we drop all
+  // invalid & following instructions:
+  const invalidIndex = instructions.findIndex(instr => instr.type === 'invalid');
+  if (invalidIndex !== -1) {
+    console.log(`Dropping ${instructions.length - invalidIndex} invalid/partial instructions`);
+    instructions = instructions.slice(0, invalidIndex);
+  }
 
   if (!instructions || instructions.length === 0) {
     throw new Error(`Could not disassemble ${symbol.name} at ${address}.`);
@@ -65,29 +81,51 @@ export async function generateSignatureForAddress(r2, symbol) {
   for (let i = 0; i < instructions.length; i++) {
     const instr = instructions[i];
 
-    const isVolatile = false;
-      // (symbol.size > PREFERRED_FINGERPRINT_BYTES) && (
-      //   instr.type?.includes('call') ||
-      //   instr.type?.includes('jmp')  ||
-      //   instr.refptr === true        ||
-      //   instr.ptr                    ||
-      //   instr.type === 'lea'
-      // );
-
-    if (isVolatile) {
-      // console.log('volatile because:',
-      //   instr.type?.includes('call') ? 'call' :
-      //   instr.type?.includes('jmp') ? 'jmp' :
-      //   instr.refptr === true ? 'refptr' :
-      //   instr.ptr ? 'ptr' :
-      //   instr.type === 'lea' ? 'lea' :
-      //   'unknown type: ' + instr.type
-      // );
-      const opcodeLength = 0;
-      pattern += instr.bytes.slice(0, opcodeLength) + '?'.repeat(instr.bytes.length - opcodeLength);
-    } else {
-      pattern += instr.bytes;
+    // For some instructions (differs per architecture) we mask certain arguments to make sure
+    // we're flexible about very common & highly variable arguments. It's OK to have a few
+    // variations, but we don't want a variation for every single build, or it'd be likely that
+    // new builds would never match.
+    let instrPattern = instr.bytes;
+    if (arch === 'x86') {
+      if (
+        instr.bytes.startsWith('81c3') ||
+        instr.bytes.startsWith('8d83') ||
+        instr.bytes.startsWith('0f84')
+      ) {
+        // add ebx, ????, lea eax, ???, je $addr - common with variable arg in our x86 examples
+        const opcodeLength = 4;
+        instrPattern = instr.bytes.slice(0, opcodeLength) + '?'.repeat(instr.bytes.length - opcodeLength);
+      } else if (
+        instr.bytes.startsWith('e8') ||
+        instr.bytes.startsWith('7e')
+      ) {
+        // x86 call a relative function address or relative jump
+        const opcodeLength = 2;
+        instrPattern = instr.bytes.slice(0, opcodeLength) + '?'.repeat(instr.bytes.length - opcodeLength);
+      }
+    } else if (arch === 'arm') {
+      if (instr.opcode.startsWith('bl ')) {
+        // Preserve the BL parts but mask the address - quite tricky!
+        instrPattern = instr.bytes.replace(/^..f...(.).$/i, "??f???$1?");
+      }
+    } else if (arch === 'arm64') {
+      if (instr.opcode.startsWith('bl ')) {
+        // Preserve the BL parts but mask the address - quite tricky!
+        instrPattern = instr.bytes.replace(/^......9(.)$/i, "??????9$1");
+      }
+    } else if (arch === 'x64') {
+      if (instr.bytes.startsWith('e8')) {
+        // x64 call to a relative function address
+        const opcodeLength = 2;
+        instrPattern = instr.bytes.slice(0, opcodeLength) + '?'.repeat(instr.bytes.length - opcodeLength);
+      } else if (instr.bytes.startsWith('0f84')) {
+        // je $addr
+        const opcodeLength = 4;
+        instrPattern = instr.bytes.slice(0, opcodeLength) + '?'.repeat(instr.bytes.length - opcodeLength);
+      }
     }
+
+    pattern += instrPattern;
   }
 
   return pattern.replace(/(..)/g, '$1 ').trim();

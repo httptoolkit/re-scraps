@@ -15,7 +15,6 @@ const bins: { [target: string]: Array<string> } = {};
 
 await Promise.all(
     Object.entries(libVersions)
-    .slice(0, 3)
     .map(async ([flutterVersion, engineVersion]: any) => {
         const allTargets = loading.getFlutterTargets(flutterVersion, engineVersion);
 
@@ -46,12 +45,15 @@ type TargetSymbol = { name: string; anchor?: string };
 const targetSymbols: TargetSymbol[] = [
     { name: 'dart::bin::SSLCertContext::CertificateCallback' },
     { name: 'X509_STORE_CTX_get_current_cert', anchor: 'dart::bin::SSLCertContext::CertificateCallback' },
-    { name: 'i2d_X509' }
+    { name: 'bssl::x509_to_buffer' },
+    { name: 'CRYPTO_BUFFER_data' }
 ];
 
 const signatures: { [target: string]: { [method: string]: { anchor?: string, signatures: Array<string> } } } = {};
 
 for (const [target, libPaths] of Object.entries(bins)) {
+    const [_platform, arch] = target.split('/');
+
     console.log(`\n\n***\n* Analyzing ${libPaths.length} binaries for target: ${target}\n***`);
     signatures[target] ||= {};
 
@@ -68,7 +70,7 @@ for (const [target, libPaths] of Object.entries(bins)) {
 
             await Promise.all(
                 Object.entries(symbols).map(async ([name, symbol], i) => {
-                    const signature = await analysis.generateSignatureForAddress(r2, symbol);
+                    const signature = await analysis.generateSignatureForAddress(r2, symbol, arch as loading.Arch);
                     console.log(`Generated signature for ${name}:`, signature);
 
                     const signatureMatches = await analysis.testSignature(r2, signature);
@@ -80,6 +82,7 @@ for (const [target, libPaths] of Object.entries(bins)) {
                     if (targetSymbols[i]?.anchor) {
                         signatures[target][name].anchor = targetSymbols[i].anchor;
                     }
+
                     if (!signatures[target][name].signatures.includes(signature)) {
                         signatures[target][name].signatures.push(signature);
                     }
@@ -95,6 +98,9 @@ for (const [target, libPaths] of Object.entries(bins)) {
     }
 }
 
+console.log('\n\nGenerated signatures to test:');
+console.log(JSON.stringify(signatures, null, 2));
+
 for (const [target, libPaths] of Object.entries(bins)) {
     const targetSignatures = Object.values(signatures[target]).map(s => Array.from(s.signatures)).flat();
     console.log(`\n\n***\n* Testing ${targetSignatures.length} signatures against ${libPaths.length} binaries for target: ${target}\n***`);
@@ -108,6 +114,11 @@ for (const [target, libPaths] of Object.entries(bins)) {
 
             console.log('Binary loaded. Testing signatures...');
             for (const [name, { anchor, signatures: methodSigs }] of Object.entries(signatures[target])) {
+                if (methodSigs.length > libPaths.length / 2) {
+                    // If the signatures are too unique, it's very likely that they'll break with every new release.
+                    throw new Error(`Signature for ${name} is too strict - ${methodSigs.length} sigs for ${libPaths.length} targets`);
+                }
+
                 console.log(`Testing signature for ${name}...`);
                 if (anchor) {
                     const anchorEntry = signatures[target][anchor];
@@ -120,7 +131,7 @@ for (const [target, libPaths] of Object.entries(bins)) {
                     for (let anchorSig of anchorEntry.signatures) {
                         for (const signature of methodSigs) {
                             const count = await analysis.testSignatureWithinAnchor(r2, anchorSig, signature);
-                            console.log(`Testing ${signature} within ${anchorSig}: ${count} matches`);
+                            console.log(`Testing ${signature} anchored by ${anchorSig}: ${count} matches`);
 
                             if (count > 1) {
                                 throw new Error(`Signature ${signature} for ${name} matched ${count} times in ${libPath} (anchored) - too broad`);
@@ -140,6 +151,12 @@ for (const [target, libPaths] of Object.entries(bins)) {
                 } else {
                     const signatureMatchPromises = Array.from(methodSigs).map(async (signature) => {
                         const matchCount = await analysis.countPatternMatches(r2, signature);
+
+                        if (matchCount > 1 && methodSigs.length === 1 && !signature.includes('?')) {
+                            // If there's only one signature and it's exact, it's OK if it matches elsewhere as well
+                            return { name, signature, matchCount };
+                        }
+
                         if (matchCount > 1) {
                             throw new Error(`Signature ${signature} for ${name} matched ${matchCount} times in ${libPath} - it's too broad within a single lib`);
                         }
@@ -172,4 +189,5 @@ for (const [target, libPaths] of Object.entries(bins)) {
     }
 }
 
+console.log('\n\n---\nVerified signatures!\n---');
 console.log(JSON.stringify(signatures, null, 2));

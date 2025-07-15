@@ -129,18 +129,25 @@ export async function getFlutterLibVersions() {
     }));
 }
 
+export type Arch = 'x64' | 'x86' | 'arm64' | 'arm';
+
 interface Target {
     flutterVersion: string,
     engineVersion: string,
     type: string,
-    arch: string,
+    arch: Arch,
     url: string,
     libPath: string
 }
 
 export function getFlutterTargets(flutterVersion: string, engineVersion: string): Array<Target> {
     return [
-        ...['x64', 'x86', 'arm64', 'arm'].map(arch => ({
+        ...([
+            'x64',
+            'x86',
+            'arm64',
+            'arm'
+        ] as const).map((arch: Arch) => ({
             flutterVersion,
             engineVersion,
             type: 'android',
@@ -148,7 +155,7 @@ export function getFlutterTargets(flutterVersion: string, engineVersion: string)
             url: `${SYMBOLS_BASE_URL}/${engineVersion}/android-${arch}/symbols.zip`,
             subzip: 'Flutter.framework.zip',
             libPath: 'libflutter.so'
-        }
+        }))
         // TODO: Add more targets later
     ];
 }
@@ -192,77 +199,3 @@ export async function getLibFile(target: Target) {
         abortController.abort();
     });
 }
-
-// async function main() {
-//     try {
-//         // 1. Get and filter tags
-//         const allTags = await getFlutterTags();
-//         const filteredTags = allTags.filter(tag => SEMVER_REGEX.test(tag.name));
-//         console.log(`\nFound ${filteredTags.length} tags matching semver format. Fetching engine versions...`);
-
-//         // 2. Fetch all engine hashes in parallel
-//         const hashPromises = filteredTags.map(tag => getEngineVersionForTag(tag.name));
-//         const hashResults = await Promise.allSettled(hashPromises);
-
-//         // 3. Group tags by hash and find unique hashes
-//         const tagsByHash = new Map();
-//         hashResults.forEach(result => {
-//             if (result.status === 'fulfilled' && result.value.hash) {
-//                 const { tagName, hash } = result.value;
-//                 if (!tagsByHash.has(hash)) {
-//                     tagsByHash.set(hash, []);
-//                 }
-//                 tagsByHash.get(hash).push(tagName);
-//             } else {
-//                 const tagName = result.reason?.tagName || 'Unknown Tag';
-//                 // console.error(`[!] ERROR fetching hash for ${tagName}: ${result.reason?.message || 'Unknown error'}`);
-//             }
-//         });
-
-//         const uniqueHashes = Array.from(tagsByHash.keys());
-//         console.log(`Found ${uniqueHashes.length} unique engine hashes. Checking for symbol files...`);
-//         console.log('--------------------------------------------------');
-
-//         // 4. Check for symbols for each unique hash in parallel
-//         const symbolCheckPromises = uniqueHashes.map(hash => checkSymbolsForHash(hash));
-//         const symbolCheckResults = await Promise.allSettled(symbolCheckPromises);
-
-//         // 5. Process and log the final results
-//         const foundSymbols = [];
-//         symbolCheckResults.forEach(result => {
-//             if (result.status === 'fulfilled' && result.value.exists) {
-//                 const { hash, symbolsUrl } = result.value;
-//                 const associatedTags = tagsByHash.get(hash);
-//                 if (associatedTags) {
-//                     associatedTags.forEach(tagName => {
-//                         foundSymbols.push({ tagName, url: symbolsUrl });
-//                     });
-//                 }
-//             } else if (!result.value.exists) {
-//                 console.log(`[!] No symbols found for hash: ${result.value.hash}`);
-//             } else {
-//                 console.log(`[!] ERROR checking symbols for hash: ${result.reason?.hash || 'Unknown hash'} - ${result.reason?.message || 'Unknown error'}`);
-//             }
-//         });
-
-//         console.log('\n--- Summary ---');
-//         console.log(`Found symbol files for ${foundSymbols.length} tags, from ${uniqueHashes.length} unique engine hashes checked.`);
-
-//         console.log('\n--- Found Symbol Files ---');
-//         if (foundSymbols.length > 0) {
-//             // Sort tags naturally for better readability
-//             foundSymbols.sort((a, b) => a.tagName.localeCompare(b.tagName, undefined, { numeric: true, sensitivity: 'base' }));
-//             foundSymbols.forEach(item => {
-//                 console.log(`${item.tagName}: ${item.url}`);
-//             });
-//         } else {
-//             console.log('No symbol files were found.');
-//         }
-
-//     } catch (error) {
-//         console.error('\nAn unrecoverable error occurred:', error);
-//     }
-// }
-
-// // --- Run the script ---
-// main();
