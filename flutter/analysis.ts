@@ -57,10 +57,21 @@ const PREFERRED_FINGERPRINT_BYTES = {
 };
 
 export async function generateSignatureForAddress(r2, symbol, arch: Arch) {
+  const address = symbol.vaddr;
+  await r2.cmd(`af @ ${address}`); // Analyze the function first (sometimes required to parse it correctly)
+
+  // In some cases (iOS) the initial symbol lookup doesn't find the size - this ensures we
+  // recheck it after the above function analysis:
+  if (symbol.size === 0) {
+    const functionInfo = await r2.cmdj(`afij @ ${address}`)[0];
+    symbol.size = functionInfo?.size;
+    if (!symbol.size) {
+      throw new Error(`Could not determine size for symbol ${symbol.name} at address ${address}.`);
+    }
+  }
+
   const bytesToFingerprint = Math.min(PREFERRED_FINGERPRINT_BYTES[arch], symbol.size);
 
-  const address = symbol.vaddr;
-  await r2.cmd(`af @ ${address}`); // Analyze the function first (some required to parse it correctly)
   let instructions = await r2.cmdj(`pDj ${bytesToFingerprint} @ ${address}`);
 
   // Instructions have variable lengths, we might get a broken partial one, which breaks
@@ -86,11 +97,17 @@ export async function generateSignatureForAddress(r2, symbol, arch: Arch) {
     // variations, but we don't want a variation for every single build, or it'd be likely that
     // new builds would never match.
     let instrPattern = instr.bytes;
-    if (arch === 'x86') {
+
+    if (instr.fcn_addr === 0) {
+      // Across all architectures, if Radare2 doesn't think this is part of the function
+      // (e.g. data) then we mask it completely.
+      instrPattern = '?'.repeat(instr.bytes.length);
+    } else if (arch === 'x86') {
       if (
         instr.bytes.startsWith('81c3') ||
         instr.bytes.startsWith('8d83') ||
-        instr.bytes.startsWith('0f84')
+        instr.bytes.startsWith('0f84') ||
+        instr.bytes.startsWith('83bb')
       ) {
         // add ebx, ????, lea eax, ???, je $addr - common with variable arg in our x86 examples
         const opcodeLength = 4;
@@ -104,7 +121,11 @@ export async function generateSignatureForAddress(r2, symbol, arch: Arch) {
         instrPattern = instr.bytes.slice(0, opcodeLength) + '?'.repeat(instr.bytes.length - opcodeLength);
       }
     } else if (arch === 'arm') {
-      if (instr.opcode.startsWith('bl ')) {
+      if (
+        instr.opcode.startsWith('bl ') ||
+        instr.opcode.startsWith('blx ') ||
+        instr.opcode.startsWith('b.w ')
+      ) {
         // Preserve the BL parts but mask the address - quite tricky!
         instrPattern = instr.bytes.replace(/^..f...(.).$/i, "??f???$1?");
       }
@@ -112,6 +133,19 @@ export async function generateSignatureForAddress(r2, symbol, arch: Arch) {
       if (instr.opcode.startsWith('bl ')) {
         // Preserve the BL parts but mask the address - quite tricky!
         instrPattern = instr.bytes.replace(/^......9(.)$/i, "??????9$1");
+      } else if (instr.opcode.startsWith('b ')) {
+        // Branch opcode here is the _last_ 2 bytes
+        const opcodeLength = 2;
+        instrPattern = '?'.repeat(instr.bytes.length - opcodeLength) + instr.bytes.slice(-opcodeLength);
+      } else if (instr.opcode.startsWith('adrp ') || instr.opcode.startsWith('adr ')) {
+        // First 5 bits (confusingly 2nd nibble) are target register
+        instrPattern = instr.bytes.replace(/^.(.)......$/i, "?$1??????");
+      } else if (instr.opcode.startsWith('add ')) {
+        // Add a value to a register - first 10 bits are target registers, last 9 bits are fixed-ish
+        instrPattern = instr.bytes.replace(/^(..)....(..)$/i, "$1????$2");
+      } else if (instr.opcode.startsWith('ldr ')) {
+        // Load - first 10 bits are target registers, last 10 bits are fixed
+        instrPattern = instr.bytes.replace(/^(..)....(..)$/i, "$1????$2");
       }
     } else if (arch === 'x64') {
       if (instr.bytes.startsWith('e8')) {
@@ -122,13 +156,24 @@ export async function generateSignatureForAddress(r2, symbol, arch: Arch) {
         // je $addr
         const opcodeLength = 4;
         instrPattern = instr.bytes.slice(0, opcodeLength) + '?'.repeat(instr.bytes.length - opcodeLength);
+      } else if (instr.bytes.startsWith('488d15')) {
+        // LEA $relative-addr
+        const opcodeLength = 6;
+        instrPattern = instr.bytes.slice(0, opcodeLength) + '?'.repeat(instr.bytes.length - opcodeLength);
+      } else if (instr.bytes.startsWith('e9')) {
+        // JMP
+        const opcodeLength = 2;
+        instrPattern = instr.bytes.slice(0, opcodeLength) + '?'.repeat(instr.bytes.length - opcodeLength);
       }
     }
 
     pattern += instrPattern;
   }
 
-  return pattern.replace(/(..)/g, '$1 ').trim();
+  return pattern
+    .replace(/\?+$/, '') // Remove trailing ?s, they're invalid (and useless)
+    .replace(/(..)/g, '$1 ') // Space separate hex pairs
+    .trim();
 }
 
 export async function findUniquePatternAddress(r2: R2Pipe, fridaPattern: string): Promise<number> {

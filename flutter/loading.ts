@@ -135,9 +135,10 @@ interface Target {
     flutterVersion: string,
     engineVersion: string,
     type: string,
-    arch: Arch,
     url: string,
-    libPath: string
+    libs: {
+        [arch in Arch]?: string[];
+    }
 }
 
 export function getFlutterTargets(flutterVersion: string, engineVersion: string): Array<Target> {
@@ -151,16 +152,16 @@ export function getFlutterTargets(flutterVersion: string, engineVersion: string)
             flutterVersion,
             engineVersion,
             type: 'android',
-            arch: arch,
             url: `${SYMBOLS_BASE_URL}/${engineVersion}/android-${arch}/symbols.zip`,
             subzip: 'Flutter.framework.zip',
-            libPath: 'libflutter.so'
+            libs: {
+                [arch]: ['libflutter.so']
+            }
         }))
-        // TODO: Add more targets later
     ];
 }
 
-export async function getLibFile(target: Target) {
+export async function getLibFiles(target: Target, targetArchs: Arch[]) {
     const abortController = new AbortController();
 
     const response = await makeRequest(target.url, {
@@ -169,30 +170,41 @@ export async function getLibFile(target: Target) {
 
     const zipStream = Readable.from(Buffer.from(await response.arrayBuffer()));
 
-    return new Promise<Buffer>((resolve, reject) => {
+    return new Promise<{ [arch in Arch]?: Buffer }>((resolve, reject) => {
         let files: string[] = [];
-        let done = false;
+
+        const remainingTargets = [...targetArchs];
+        const result: { [arch in Arch]?: Buffer } = {};
+
         zipStream
             .pipe(unzipper.Parse())
             .on('entry', async (entry: unzipper.Entry) => {
                 files.push(entry.path);
 
-                if (entry.path === target.libPath) {
-                    const libBuffer = await entry.buffer();
-                    done = true;
-                    resolve(libBuffer);
-                } else {
-                    entry.autodrain();
+                let matched = false;
+                for (const archTarget of remainingTargets) {
+                    const paths = target.libs[archTarget]!;
+                    if (paths.includes(entry.path)) {
+                        remainingTargets.splice(remainingTargets.indexOf(archTarget), 1);
+                        result[archTarget] = await entry.buffer();
+                        matched = true;
+                    }
+                    break;
+                }
+
+                if (!matched) entry.autodrain();
+                if (remainingTargets.length === 0) {
+                    resolve(result);
                 }
             })
             .on('error', reject)
             .on('finish', () => {
-                if (done) return;
+                if (remainingTargets.length === 0) return;
 
-                console.log(`Could not find ${target.libPath} in the downloaded bundle. Available files:${files.join('\n')}`);
+                console.log(`Could not find ${remainingTargets} in the downloaded bundle. Available files:${files.join('\n')}`);
                 reject(
-                    new Error(`Could not find library file at ${target.libPath} for ${target.flutterVersion}:${target.engineVersion} on ${target.type}/${target.arch}`)
-                )
+                    new Error(`Could not find ${remainingTargets} for ${target.flutterVersion}:${target.engineVersion} on ${target.type}`)
+                );
             });
     }).finally(() => {
         // On error/success, stop streaming more body, we're done

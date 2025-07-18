@@ -19,21 +19,32 @@ await Promise.all(
         const allTargets = loading.getFlutterTargets(flutterVersion, engineVersion);
 
         await Promise.all(allTargets.map(async (target) => {
-            const filePath = `./tmp/${flutterVersion}/${target.type}/${target.arch}`;
-            await fs.mkdir(filePath, { recursive: true });
+            let missingArchTargets: loading.Arch[] = [];
+            for (const arch of Object.keys(target.libs)) {
+                bins[`${target.type}/${arch}`] ||= [];
 
-            const libPath = `${filePath}/lib.bin`;
-            if (await exists(libPath)) {
-                console.log(`Using cached version of ${libPath}`);
-            } else {
-                console.log(`Downloading Flutter library for version: ${flutterVersion}, target: ${target.type}/${target.arch}`);
-                const libFile = await loading.getLibFile(target);
-                await fs.writeFile(libPath, libFile);
-                console.log('Flutter library downloaded for version:', flutterVersion, 'target:', target.type, target.arch);
+                const filePath = `./tmp/${flutterVersion}/${target.type}/${arch}`;
+                await fs.mkdir(filePath, { recursive: true });
+
+                const libPath = `${filePath}/lib.bin`;
+                if (await exists(libPath)) {
+                    console.log(`Using cached version of ${libPath}`);
+                    bins[`${target.type}/${arch}`].push(libPath);
+                } else {
+                    missingArchTargets.push(arch as loading.Arch);
+                }
             }
 
-            bins[`${target.type}/${target.arch}`] ||= [];
-            bins[`${target.type}/${target.arch}`].push(libPath);
+            if (missingArchTargets.length > 0) {
+                const libFiles = await loading.getLibFiles(target, missingArchTargets);
+                for (const [arch, libFile] of Object.entries(libFiles)) {
+                    const filePath = `./tmp/${flutterVersion}/${target.type}/${arch}`;
+                    const libPath = `${filePath}/lib.bin`;
+                    await fs.writeFile(libPath, libFile);
+                    bins[`${target.type}/${arch}`].push(libPath);
+                    console.log(`Flutter library downloaded for version: ${flutterVersion}, target: ${target.type}/${arch}`);
+                }
+            }
         }));
     })
 );
@@ -46,7 +57,7 @@ const targetSymbols: TargetSymbol[] = [
     { name: 'dart::bin::SSLCertContext::CertificateCallback' },
     { name: 'X509_STORE_CTX_get_current_cert', anchor: 'dart::bin::SSLCertContext::CertificateCallback' },
     { name: 'bssl::x509_to_buffer' },
-    { name: 'CRYPTO_BUFFER_data' }
+    { name: 'i2d_X509', anchor: 'bssl::x509_to_buffer' }
 ];
 
 const signatures: { [target: string]: { [method: string]: { anchor?: string, signatures: Array<string> } } } = {};
@@ -114,7 +125,7 @@ for (const [target, libPaths] of Object.entries(bins)) {
 
             console.log('Binary loaded. Testing signatures...');
             for (const [name, { anchor, signatures: methodSigs }] of Object.entries(signatures[target])) {
-                if (methodSigs.length > libPaths.length / 2) {
+                if (libPaths.length > 2 && methodSigs.length > libPaths.length / 2) {
                     // If the signatures are too unique, it's very likely that they'll break with every new release.
                     throw new Error(`Signature for ${name} is too strict - ${methodSigs.length} sigs for ${libPaths.length} targets`);
                 }
