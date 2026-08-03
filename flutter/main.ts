@@ -1,6 +1,8 @@
 import * as fs from 'fs/promises';
+import { delay } from '@httptoolkit/util';
 import * as loading from './loading.ts';
 import * as analysis from './analysis.ts';
+import * as elf from './elf.ts';
 
 const libVersions = await loading.getFlutterLibVersions();
 console.log('Found Flutter library versions:', libVersions);
@@ -13,54 +15,136 @@ const exists = (path: string) => fs.access(path).then(() => true).catch(() => fa
 
 const bins: { [target: string]: Array<string> } = {};
 
-await Promise.all(
-    Object.entries(libVersions)
-    .map(async ([flutterVersion, engineVersion]: any) => {
-        const allTargets = loading.getFlutterTargets(flutterVersion, engineVersion);
+const modes = (process.env.MODES?.split(',') ?? ['debug', 'release']) as loading.Mode[];
+console.log('Analyzing modes:', modes);
 
-        await Promise.all(allTargets.map(async (target) => {
-            let missingArchTargets: loading.Arch[] = [];
-            for (const arch of Object.keys(target.libs)) {
-                bins[`${target.type}/${arch}`] ||= [];
+// These are large downloads, and firing all of them at once just makes the connections
+// time out, so we run a fixed-size pool of them instead:
+const DOWNLOAD_CONCURRENCY = 4;
+const DOWNLOAD_ATTEMPTS = 3;
 
-                const filePath = `./tmp/${flutterVersion}/${target.type}/${arch}`;
-                await fs.mkdir(filePath, { recursive: true });
+async function runPooled<T>(tasks: Array<() => Promise<T>>, concurrency: number) {
+    const queue = [...tasks];
+    const workers = Array.from({ length: Math.min(concurrency, queue.length) }, async () => {
+        let task: (() => Promise<T>) | undefined;
+        while ((task = queue.shift())) await task();
+    });
+    await Promise.all(workers);
+}
 
-                const libPath = `${filePath}/lib.bin`;
-                if (await exists(libPath)) {
-                    console.log(`Using cached version of ${libPath}`);
-                    bins[`${target.type}/${arch}`].push(libPath);
-                } else {
-                    missingArchTargets.push(arch as loading.Arch);
-                }
+const downloadTasks = Object.entries(libVersions).flatMap(([flutterVersion, engineVersion]: any) =>
+    loading.getFlutterTargets(flutterVersion, engineVersion, modes).map((target) => async () => {
+        const libPathFor = (arch: string) =>
+            `./tmp/${flutterVersion}/${target.type}/${arch}/lib.bin`;
+
+        const missingArchTargets: loading.Arch[] = [];
+        for (const arch of Object.keys(target.libs)) {
+            bins[`${target.type}/${arch}`] ||= [];
+            await fs.mkdir(`./tmp/${flutterVersion}/${target.type}/${arch}`, { recursive: true });
+
+            if (await exists(libPathFor(arch))) {
+                console.log(`Using cached version of ${libPathFor(arch)}`);
+                bins[`${target.type}/${arch}`].push(libPathFor(arch));
+            } else {
+                missingArchTargets.push(arch as loading.Arch);
             }
+        }
 
-            if (missingArchTargets.length > 0) {
+        if (missingArchTargets.length === 0) return;
+
+        for (let attempt = 1; ; attempt++) {
+            try {
                 const libFiles = await loading.getLibFiles(target, missingArchTargets);
                 for (const [arch, libFile] of Object.entries(libFiles)) {
-                    const filePath = `./tmp/${flutterVersion}/${target.type}/${arch}`;
-                    const libPath = `${filePath}/lib.bin`;
-                    await fs.writeFile(libPath, libFile);
-                    bins[`${target.type}/${arch}`].push(libPath);
+                    await fs.writeFile(libPathFor(arch), libFile);
+                    bins[`${target.type}/${arch}`].push(libPathFor(arch));
                     console.log(`Flutter library downloaded for version: ${flutterVersion}, target: ${target.type}/${arch}`);
                 }
+                return;
+            } catch (e) {
+                if (attempt >= DOWNLOAD_ATTEMPTS) throw e;
+                console.warn(`Download of ${target.url} failed (attempt ${attempt}), retrying:`, (e as Error).message);
+                await delay(2000 * attempt);
             }
-        }));
+        }
     })
 );
+
+await runPooled(downloadTasks, DOWNLOAD_CONCURRENCY);
 
 console.log(bins);
 
 type TargetSymbol = { name: string; anchor?: string };
 
-const targetSymbols: TargetSymbol[] = [
+// In release builds LTO inlines X509_STORE_CTX_get_current_cert (a one-line accessor) into
+// its callers, so there's no function left to find. Reading the certificate out of the
+// store there needs a separate approach - see getCurrentCertOffset.
+const getTargetSymbols = (targetType: string): TargetSymbol[] => [
     { name: 'dart::bin::SSLCertContext::CertificateCallback' },
-    { name: 'X509_STORE_CTX_get_current_cert', anchor: 'dart::bin::SSLCertContext::CertificateCallback' },
+    ...(targetType.endsWith('-release') ? [] : [
+        { name: 'X509_STORE_CTX_get_current_cert', anchor: 'dart::bin::SSLCertContext::CertificateCallback' }
+    ]),
     { name: 'bssl::x509_to_buffer' },
     { name: 'i2d_X509', anchor: 'bssl::x509_to_buffer' }
 ];
 
-const signatures: { [target: string]: { [method: string]: { anchor?: string, signatures: Array<string> } } } = {};
+// Symbols we only ever scan forwards from, rather than calling. For these the exact entry
+// point doesn't matter, so overlapping matches from differently-prologued builds are fine.
+// Everything else has to resolve to exactly one address.
+const ANCHOR_ONLY_SYMBOLS = ['bssl::x509_to_buffer'];
+
+const patternByteLength = (signature: string) => (signature.length + 1) / 3;
+
+const CERTIFICATE_CALLBACK = 'dart::bin::SSLCertContext::CertificateCallback';
+
+// Release builds inline X509_STORE_CTX_get_current_cert away entirely, so instead of a
+// function to call we record the instruction that reads the field, and recover the offset
+// from it at runtime. This is matched *within* its anchor, not at the anchor's call sites.
+const CURRENT_CERT_FIELD = 'X509_STORE_CTX::current_cert';
+
+// How much of the anchor function the Frida script scans to find that instruction. Every
+// CertificateCallback we've seen is under 600 bytes.
+const RUNTIME_SCAN_BYTES = 0x400;
+
+// A single Thumb load is only two bytes, which is short enough to collide by chance with the
+// equivalent pattern from another build, so we require some following context too.
+const MIN_FIELD_PATTERN_BYTES = 4;
+
+const ARCH_BITS: { [arch in loading.Arch]: 32 | 64 } = {
+    arm64: 64, x64: 64, arm: 32, x86: 32
+};
+
+const OFFSET_CACHE_PATH = './tmp/current-cert-offsets.json';
+const offsetCache: { [key: string]: number } = await fs.readFile(OFFSET_CACHE_PATH, 'utf8')
+    .then(JSON.parse)
+    .catch(() => ({}));
+
+// The field offset is a property of the bundled BoringSSL, not of the build mode, so we
+// read it from the debug build of the same version, where the accessor still exists and
+// states the offset unambiguously.
+async function getCurrentCertOffset(flutterVersion: string, bits: 32 | 64) {
+    const cacheKey = `${flutterVersion}/${bits}`;
+    if (offsetCache[cacheKey] !== undefined) return offsetCache[cacheKey];
+
+    const libPath = `./tmp/${flutterVersion}/android/${bits === 64 ? 'x64' : 'x86'}/lib.bin`;
+    const r2 = await analysis.loadBin(libPath);
+    try {
+        const symbols = await analysis.getSymbols(r2, ['X509_STORE_CTX_get_current_cert']);
+        const offset = await analysis.getAccessorFieldOffset(r2, symbols['X509_STORE_CTX_get_current_cert']);
+        offsetCache[cacheKey] = offset;
+        await fs.writeFile(OFFSET_CACHE_PATH, JSON.stringify(offsetCache, null, 2));
+        return offset;
+    } finally {
+        await r2.quit();
+    }
+}
+
+type AnchorMode = 'call-target' | 'within';
+const signatures: {
+    [target: string]: {
+        [method: string]: { anchor?: string, anchorMode?: AnchorMode, signatures: Array<string> }
+    }
+} = {};
 
 for (const [target, libPaths] of Object.entries(bins)) {
     const [_platform, arch] = target.split('/');
@@ -76,11 +160,12 @@ for (const [target, libPaths] of Object.entries(bins)) {
             r2 = await analysis.loadBin(libPath);
             console.log('Binary loaded. Searching for symbols...');
 
+            const targetSymbols = getTargetSymbols(_platform);
             const symbols = await analysis.getSymbols(r2, targetSymbols.map(s => s.name));
             console.log('Found symbols:', symbols);
 
             await Promise.all(
-                Object.entries(symbols).map(async ([name, symbol], i) => {
+                Object.entries(symbols).map(async ([name, symbol]) => {
                     const signature = await analysis.generateSignatureForAddress(r2, symbol, arch as loading.Arch);
                     console.log(`Generated signature for ${name}:`, signature);
 
@@ -89,9 +174,10 @@ for (const [target, libPaths] of Object.entries(bins)) {
                         throw new Error(`Signature for ${name} did not match any instructions in ${libPath}.`);
                     }
 
+                    const anchor = targetSymbols.find(s => s.name === name)?.anchor;
                     signatures[target][name] ||= { signatures: [] };
-                    if (targetSymbols[i]?.anchor) {
-                        signatures[target][name].anchor = targetSymbols[i].anchor;
+                    if (anchor) {
+                        signatures[target][name].anchor = anchor;
                     }
 
                     if (!signatures[target][name].signatures.includes(signature)) {
@@ -99,6 +185,30 @@ for (const [target, libPaths] of Object.entries(bins)) {
                     }
                 })
             );
+
+            if (_platform.endsWith('-release')) {
+                const flutterVersion = libPath.split('/')[2];
+                const fieldOffset = await getCurrentCertOffset(flutterVersion, ARCH_BITS[arch as loading.Arch]);
+
+                const fieldSignature = await analysis.generateFieldLoadSignature(
+                    r2,
+                    symbols[CERTIFICATE_CALLBACK],
+                    fieldOffset,
+                    arch as loading.Arch,
+                    RUNTIME_SCAN_BYTES,
+                    MIN_FIELD_PATTERN_BYTES
+                );
+                console.log(`Generated ${CURRENT_CERT_FIELD} (+0x${fieldOffset.toString(16)}) signature:`, fieldSignature);
+
+                signatures[target][CURRENT_CERT_FIELD] ||= {
+                    anchor: CERTIFICATE_CALLBACK,
+                    anchorMode: 'within',
+                    signatures: []
+                };
+                if (!signatures[target][CURRENT_CERT_FIELD].signatures.includes(fieldSignature)) {
+                    signatures[target][CURRENT_CERT_FIELD].signatures.push(fieldSignature);
+                }
+            }
 
         } catch (e) {
             console.error('Error during analysis:', e);
@@ -109,7 +219,103 @@ for (const [target, libPaths] of Object.entries(bins)) {
     }
 }
 
-console.log('\n\nGenerated signatures to test:');
+console.log('\n\nGenerated signatures, before merging:');
+console.log(JSON.stringify(signatures, null, 2));
+
+// Signatures generated from different builds usually differ in only a handful of nibbles,
+// so we try to combine them. Fewer signatures means fewer scans of the whole module at
+// runtime, and a merged signature covers builds we've never seen, provided it stays
+// specific enough to still match exactly once everywhere.
+for (const [target, libPaths] of Object.entries(bins)) {
+    const [platform] = target.split('/');
+
+    // Only the unanchored searches scan the whole module, so they're the ones worth
+    // shrinking. The anchored ones only ever scan a few bytes at each call site.
+    const unanchored = Object.entries(signatures[target])
+        .filter(([, info]) => !info.anchor)
+        .map(([name]) => name);
+
+    if (unanchored.length === 0) continue;
+
+    console.log(`\n\n***\n* Merging signatures for target: ${target}\n***`);
+
+    const executableBytes = new Map<string, string>();
+    for (const libPath of libPaths) {
+        const lib = await fs.readFile(libPath);
+        executableBytes.set(libPath, elf.getExecutableBytes(lib).toString('latin1'));
+    }
+
+    for (const name of unanchored) {
+        const anchorOnly = ANCHOR_ONLY_SYMBOLS.includes(name);
+
+        // Scanning whole libraries is slow and we re-test the same patterns constantly as
+        // we try combinations, so results are memoised per pattern & library.
+        const matchCache = new Map<string, number[]>();
+        const matchesFor = (libPath: string, pattern: string) => {
+            const cacheKey = `${libPath} ${pattern}`;
+            let matches = matchCache.get(cacheKey);
+            if (matches === undefined) {
+                matches = analysis.findPatternMatchesInBuffer(
+                    executableBytes.get(libPath)!,
+                    analysis.compilePattern(pattern)
+                );
+                matchCache.set(cacheKey, matches);
+            }
+            return matches;
+        };
+
+        // A candidate set is only good if every library still resolves exactly as the Frida
+        // script requires, so this applies the same rules the script itself does.
+        const isValid = (candidates: string[]) => libPaths.every((libPath) => {
+            const found = candidates.flatMap((pattern) =>
+                matchesFor(libPath, pattern).map((offset) => ({
+                    offset,
+                    length: patternByteLength(pattern)
+                }))
+            );
+
+            if (found.length === 0) return false;
+            if (!anchorOnly) return found.length === 1;
+
+            // Anchors tolerate multiple matches, but only where they all overlap the first,
+            // which proves they cover the same code rather than separate sites.
+            found.sort((a, b) => a.offset - b.offset);
+            const firstMatchEnd = found[0].offset + found[0].length;
+            return found.every((match) => match.offset < firstMatchEnd);
+        });
+
+        let current = signatures[target][name].signatures;
+        const originalCount = current.length;
+
+        let merging = true;
+        while (merging && current.length > 1) {
+            merging = false;
+
+            outer: for (let i = 0; i < current.length; i++) {
+                for (let j = i + 1; j < current.length; j++) {
+                    const merged = analysis.mergePatterns(current[i], current[j]);
+                    if (!merged) continue;
+
+                    const candidates = current
+                        .filter((_, index) => index !== i && index !== j)
+                        .concat(merged);
+
+                    if (isValid(candidates)) {
+                        console.log(`Merged 2 signatures for ${name}:\n  ${current[i]}\n  ${current[j]}\n  => ${merged}`);
+                        current = candidates;
+                        merging = true;
+                        break outer;
+                    }
+                }
+            }
+        }
+
+        signatures[target][name].signatures = current;
+        console.log(`${platform} ${name}: ${originalCount} -> ${current.length} signatures`);
+    }
+}
+
+console.log('\n\nMerged signatures to test:');
 console.log(JSON.stringify(signatures, null, 2));
 
 for (const [target, libPaths] of Object.entries(bins)) {
@@ -124,69 +330,125 @@ for (const [target, libPaths] of Object.entries(bins)) {
             r2 = await analysis.loadBin(libPath);
 
             console.log('Binary loaded. Testing signatures...');
-            for (const [name, { anchor, signatures: methodSigs }] of Object.entries(signatures[target])) {
+            for (const [name, { anchor, anchorMode, signatures: methodSigs }] of Object.entries(signatures[target])) {
                 if (libPaths.length > 2 && methodSigs.length > libPaths.length / 2) {
                     // If the signatures are too unique, it's very likely that they'll break with every new release.
                     throw new Error(`Signature for ${name} is too strict - ${methodSigs.length} sigs for ${libPaths.length} targets`);
                 }
 
                 console.log(`Testing signature for ${name}...`);
-                if (anchor) {
+                if (anchorMode === 'within') {
+                    // This isn't a function to call, but an instruction inside the anchor,
+                    // so we check that exactly one signature matches within the region the
+                    // Frida script will scan - regardless of which anchor variant matched.
+                    const anchorEntry = signatures[target][anchor!];
+                    if (!anchorEntry?.signatures) {
+                        throw new Error(`Missing anchor signature for anchor ${anchor}`);
+                    }
+
+                    let checkedAnchors = 0;
+
+                    for (const anchorSig of anchorEntry.signatures) {
+                        const anchorAddresses = await analysis.findPatternAddresses(r2, anchorSig);
+                        if (anchorAddresses.length === 0) continue;
+
+                        const scanWindow = await analysis.readBytes(
+                            r2, Math.min(...anchorAddresses), RUNTIME_SCAN_BYTES
+                        );
+                        const matches = methodSigs.reduce(
+                            (total, signature) => total + analysis.countPatternMatchesIn(scanWindow, signature),
+                            0
+                        );
+
+                        if (matches !== 1) {
+                            throw new Error(`${matches} signatures for ${name} matched within anchor ${anchor} in ${libPath} - expected exactly one`);
+                        }
+                        checkedAnchors++;
+                    }
+
+                    if (checkedAnchors === 0) {
+                        throw new Error(`No anchor signatures for ${anchor} matched in ${libPath}, so ${name} could not be checked`);
+                    }
+                    console.log(`Signature for ${name} matched uniquely within anchor ${anchor} in ${libPath}`);
+                } else if (anchor) {
                     const anchorEntry = signatures[target][anchor];
                     if (!anchorEntry || !anchorEntry.signatures) {
                         throw new Error(`Missing anchor signature for anchor ${anchor}`);
                     }
 
-                    let matchCount = 0;
+                    // Different anchor & signature variants can each resolve the same
+                    // function, so we compare the addresses they resolve to, rather than
+                    // counting how many combinations matched.
+                    const resolvedAddresses: number[] = [];
 
                     for (let anchorSig of anchorEntry.signatures) {
                         for (const signature of methodSigs) {
-                            const count = await analysis.testSignatureWithinAnchor(r2, anchorSig, signature);
-                            console.log(`Testing ${signature} anchored by ${anchorSig}: ${count} matches`);
+                            const addresses = await analysis.findSignatureWithinAnchor(r2, anchorSig, signature);
+                            console.log(`Testing ${signature} anchored by ${anchorSig}: ${addresses.length} matches`);
 
-                            if (count > 1) {
-                                throw new Error(`Signature ${signature} for ${name} matched ${count} times in ${libPath} (anchored) - too broad`);
+                            if (addresses.length > 1) {
+                                throw new Error(`Signature ${signature} for ${name} matched ${addresses.length} times in ${libPath} (anchored) - too broad`);
                             }
-                            if (count === 1) {
-                                matchCount++;
+                            if (addresses.length === 1) {
+                                resolvedAddresses.push(addresses[0]);
                                 console.log(`Signature for ${name} matched at a call site in anchor ${anchor} in ${libPath}`);
                             }
                         }
                     }
-                    if (matchCount === 0) {
+                    if (resolvedAddresses.length === 0) {
                         throw new Error(`No signatures for ${name} matched any call site in anchor ${anchor} in ${libPath}`);
                     }
-                    if (matchCount > 1) {
-                        throw new Error(`Multiple signatures for ${name} matched in ${libPath} (anchored) - too broad`);
+
+                    // Every anchor & signature combination has to agree on the address, since
+                    // the runtime takes whichever it finds first.
+                    if (new Set(resolvedAddresses).size !== 1) {
+                        throw new Error(`Signatures for ${name} resolved to ${new Set(resolvedAddresses).size} different addresses in ${libPath} (anchored)`);
                     }
                 } else {
                     const signatureMatchPromises = Array.from(methodSigs).map(async (signature) => {
-                        const matchCount = await analysis.countPatternMatches(r2, signature);
+                        const addresses = await analysis.findPatternAddresses(r2, signature);
+                        const matchCount = addresses.length;
 
                         if (matchCount > 1 && methodSigs.length === 1 && !signature.includes('?')) {
                             // If there's only one signature and it's exact, it's OK if it matches elsewhere as well
-                            return { name, signature, matchCount };
+                            return { name, signature, matchCount, addresses };
                         }
 
                         if (matchCount > 1) {
                             throw new Error(`Signature ${signature} for ${name} matched ${matchCount} times in ${libPath} - it's too broad within a single lib`);
                         }
                         return matchCount === 1
-                            ? { name, signature, matchCount }
+                            ? { name, signature, matchCount, addresses }
                             : undefined;
                     });
 
                     const signatureMatches = (await Promise.all(signatureMatchPromises)).filter(Boolean);
 
-                    if (signatureMatches.length > 1) {
-                        console.log(signatureMatches);
-                        throw new Error(`Multiple signatures for ${name} matched in ${libPath} - a signature is too broad and matches across libs`);
-                    } else if (signatureMatches.length === 0) {
+                    if (signatureMatches.length === 0) {
                         throw new Error(`No signatures for ${name} matched in ${libPath} - something is very wrong`);
                     }
 
-                    const results = await Promise.all(signatureMatches);
-                    results.forEach(result => {
+                    const matches = signatureMatches
+                        .flatMap(m => m!.addresses.map(address => ({ address, signature: m!.signature })))
+                        .sort((a, b) => a.address - b.address);
+
+                    if (ANCHOR_ONLY_SYMBOLS.includes(name)) {
+                        // A signature from a build with a shorter prologue also matches part-way
+                        // into the same function in a build with a longer one. We only accept
+                        // that where the later match falls inside the first match, proving it's
+                        // the same code rather than a second, unrelated site.
+                        const firstMatchEnd = matches[0].address + patternByteLength(matches[0].signature);
+                        if (!matches.every(m => m.address < firstMatchEnd)) {
+                            console.log(matches);
+                            throw new Error(`Signatures for ${name} matched ${matches.length} separate sites in ${libPath} - too broad`);
+                        }
+                    } else if (matches.length !== 1) {
+                        // Anything we call or hook has to resolve to exactly one address.
+                        console.log(matches);
+                        throw new Error(`Signatures for ${name} matched ${matches.length} times in ${libPath} - expected exactly one`);
+                    }
+
+                    signatureMatches.forEach(result => {
                         console.log(`Signature for ${result!.name} matched ${result!.matchCount} times in ${libPath}`);
                     });
                 }
