@@ -56,7 +56,34 @@ const PREFERRED_FINGERPRINT_BYTES = {
   "arm64": 36
 };
 
-export async function generateSignatureForAddress(r2, symbol, arch: Arch) {
+/**
+ * Builds symbol entries from addresses sourced elsewhere - used for Apple platforms, where
+ * the shipped binary is stripped and the addresses come from its dSYM. Radare2 still works
+ * out each function's extent from the code itself.
+ */
+export async function getSymbolsFromAddresses(
+  r2: R2Pipe,
+  addresses: { [name: string]: number },
+  wanted: Array<{ name: string, symbolName: string }>
+) {
+  const symbols: { [name: string]: { name: string, vaddr: number, size: number } } = {};
+
+  for (const { name, symbolName } of wanted) {
+    const vaddr = addresses[symbolName];
+    if (vaddr === undefined) continue;
+
+    await r2.cmd(`af @ ${vaddr}`);
+    const functionInfo = (await r2.cmdj(`afij @ ${vaddr}`))?.[0];
+    symbols[name] = { name, vaddr, size: functionInfo?.size ?? 0 };
+  }
+
+  const missing = wanted.filter(({ name }) => !symbols[name]).map(({ symbolName }) => symbolName);
+  if (missing.length) throw new Error(`Missing symbols in provided addresses: ${missing}`);
+
+  return symbols;
+}
+
+export async function generateSignatureForAddress(r2, symbol, arch: Arch, fingerprintBytes?: number) {
   const address = symbol.vaddr;
   await r2.cmd(`af @ ${address}`); // Analyze the function first (sometimes required to parse it correctly)
 
@@ -70,7 +97,10 @@ export async function generateSignatureForAddress(r2, symbol, arch: Arch) {
     }
   }
 
-  const bytesToFingerprint = Math.min(PREFERRED_FINGERPRINT_BYTES[arch], symbol.size);
+  const bytesToFingerprint = Math.min(
+    fingerprintBytes ?? PREFERRED_FINGERPRINT_BYTES[arch],
+    symbol.size
+  );
 
   let instructions = await r2.cmdj(`pDj ${bytesToFingerprint} @ ${address}`);
 
@@ -190,6 +220,23 @@ function maskInstruction(instr, arch: Arch) {
         // JMP
         const opcodeLength = 2;
         instrPattern = instr.bytes.slice(0, opcodeLength) + '?'.repeat(instr.bytes.length - opcodeLength);
+      } else if (/\brip\b/.test(instr.opcode)) {
+        // Anything addressed relative to RIP - stack guard reads, global loads and so on.
+        // The 32-bit displacement moves with every build, so only the operand itself is
+        // masked: REX prefix (optional), opcode (1-2 bytes) and ModRM come first.
+        let prefixBytes = 0;
+        const byteAt = (index: number) => parseInt(instr.bytes.slice(index * 2, (index * 2) + 2), 16);
+
+        if (byteAt(0) >= 0x40 && byteAt(0) <= 0x4f) prefixBytes++; // REX
+        if (byteAt(prefixBytes) === 0x0f) prefixBytes++; // Two-byte opcode escape
+        prefixBytes += 2; // Opcode & ModRM
+
+        const displacementStart = prefixBytes * 2;
+        if (instr.bytes.length >= displacementStart + 8) {
+          instrPattern = instr.bytes.slice(0, displacementStart)
+            + '????????'
+            + instr.bytes.slice(displacementStart + 8);
+        }
       }
     }
 
@@ -212,6 +259,11 @@ function formatPattern(pattern: string) {
 const MEMORY_OPERAND_REGEX = /\[\s*([a-z][a-z0-9]*)\s*(?:[,+]\s*(0x[0-9a-f]+|\d+))?\s*\]/i;
 
 const STACK_REGISTERS = ['sp', 'esp', 'rsp', 'ebp', 'rbp', 'pc', 'rip'];
+
+const CALL_TYPES = ['call', 'ucall', 'bl', 'blx', 'jal'];
+
+// A field accessor does nothing but read one field and return, so it's always tiny
+const MAX_ACCESSOR_BYTES = 128;
 
 function parseMemoryOperand(opcode: string) {
   const match = opcode?.match(MEMORY_OPERAND_REGEX);
@@ -249,6 +301,56 @@ export async function getAccessorFieldOffset(r2: R2Pipe, symbol): Promise<number
     throw new Error(`Could not find a field load in accessor ${symbol.name}`);
   }
   return offset;
+}
+
+/**
+ * Finds a one-line field accessor by looking at what an anchor function calls.
+ *
+ * Needed on macOS, where identical-code-folding merges these tiny accessors together so the
+ * name we want is gone from the symbol table, even though the function itself is still there
+ * and still called. Since we already know the field offset, the accessor is unmistakable:
+ * it loads that field from its first argument and returns.
+ */
+export async function findFieldAccessorInAnchor(
+  r2: R2Pipe,
+  anchorSymbol,
+  fieldOffset: number,
+  anchorInstructions = 100
+): Promise<number> {
+  await r2.cmd(`af @ ${anchorSymbol.vaddr}`);
+  const instructions = await r2.cmdj(`pDj ${anchorInstructions} @ ${anchorSymbol.vaddr}`);
+
+  const callTargets = (Array.isArray(instructions) ? instructions : [])
+    .filter((instr) => CALL_TYPES.includes(instr.type) && typeof instr.jump === 'number')
+    .map((instr) => instr.jump);
+
+  const matches = new Set<number>();
+
+  for (const target of new Set(callTargets)) {
+    await r2.cmd(`af @ ${target}`);
+    const info = (await r2.cmdj(`afij @ ${target}`))?.[0];
+
+    // Apple builds wrap even these one-liners in a stack-protector prologue, so the load
+    // isn't necessarily the first instruction - but the function is still tiny, and does
+    // nothing beyond reading the field and returning it.
+    if (!info?.size || info.size > MAX_ACCESSOR_BYTES) continue;
+
+    const body = await r2.cmdj(`pDj ${info.size} @ ${target}`);
+    if (!Array.isArray(body)) continue;
+
+    const readsField = body.some((instr) => isFieldLoad(instr, fieldOffset));
+    const returns = body.some((instr) => instr.type === 'ret');
+
+    if (readsField && returns) matches.add(target);
+  }
+
+  if (matches.size !== 1) {
+    throw new Error(
+      `Found ${matches.size} accessors for field +0x${fieldOffset.toString(16)} called by ${anchorSymbol.name}`
+    );
+  }
+
+  return [...matches][0];
 }
 
 /**
@@ -455,16 +557,8 @@ export async function findSignatureWithinAnchor(r2: R2Pipe, anchorPattern: strin
   // Find all function calls in the anchor:
   const callTargets: number[] = [];
   for (const instr of instructions) {
-    if (
-      instr.type === 'call' ||
-      instr.type === 'ucall' ||
-      instr.type === 'bl' ||
-      instr.type === 'blx' ||
-      instr.type === 'jal'
-    ) {
-      if (typeof instr.jump === 'number') {
-        callTargets.push(instr.jump);
-      }
+    if (CALL_TYPES.includes(instr.type) && typeof instr.jump === 'number') {
+      callTargets.push(instr.jump);
     }
   }
 

@@ -3,6 +3,7 @@ import * as fs from 'node:fs/promises';
 import * as unzipper from 'unzipper';
 import { delay } from '@httptoolkit/util';
 import { stripDebugSections } from './elf.ts';
+import { isFatBinary, sliceFatBinary, readSymbolAddresses } from './macho.ts';
 
 const GITHUB_API_BASE = 'https://api.github.com';
 const GITHUB_REPO = 'flutter/flutter';
@@ -36,7 +37,10 @@ async function makeRequest(urlString: string, options: RequestInit = {}) {
 
     if (!response.ok) {
         const errorText = await response.text();
-        throw new Error(`Request to ${urlString} fialed with status ${response.status}: ${errorText}`);
+        const error: Error & { status?: number } =
+            new Error(`Request to ${urlString} fialed with status ${response.status}: ${errorText}`);
+        error.status = response.status;
+        throw error;
     }
 
     return response;
@@ -172,7 +176,17 @@ export interface Target {
     url: string,
     libs: {
         [arch in Arch]?: string[];
-    }
+    },
+    // Apple platforms strip the framework that ships in an app and put the symbols in a
+    // separate dSYM, shipped in the same archive. Where this is set we read addresses from
+    // there and the code from the binary above.
+    symbolLibs?: {
+        [arch in Arch]?: string[];
+    },
+    // Fallback archive for symbols, for versions that published the dSYM separately
+    symbolUrl?: string,
+    // Universal binaries have to be split before Radare2 will read them.
+    sliceArch?: Arch
 }
 
 // Android dropped x86 AOT support, so there is no release engine build for it at all.
@@ -181,78 +195,275 @@ const ANDROID_ARCHS: { [mode in Mode]: readonly Arch[] } = {
     release: ['arm64', 'arm', 'x64']
 };
 
+// The path to the shipped framework, and to its dSYM, both inside one archive. Since
+// Flutter 3.27 the dSYM is bundled into the xcframework rather than published separately,
+// so that apps can embed it for App Store validation (flutter/flutter#153215).
+const IOS_BINARIES = [
+    'Flutter.xcframework/ios-arm64/Flutter.framework/Flutter',
+    'Flutter.xcframework/ios-arm64_armv7/Flutter.framework/Flutter',
+    'Flutter.xcframework/ios-armv7_arm64/Flutter.framework/Flutter'
+];
+// Older releases published the dSYM as its own archive instead
+const STANDALONE_DSYM_PATHS = ['Flutter.dSYM/Contents/Resources/DWARF/Flutter'];
+
+const IOS_SYMBOLS = [
+    'Flutter.xcframework/ios-arm64/dSYMs/Flutter.framework.dSYM/Contents/Resources/DWARF/Flutter',
+    'Flutter.xcframework/ios-arm64_armv7/dSYMs/Flutter.framework.dSYM/Contents/Resources/DWARF/Flutter'
+];
+
+const MACOS_BINARIES = [
+    'FlutterMacOS.xcframework/macos-arm64_x86_64/FlutterMacOS.framework/Versions/A/FlutterMacOS'
+];
+const MACOS_SYMBOLS = [
+    'FlutterMacOS.xcframework/macos-arm64_x86_64/dSYMs/FlutterMacOS.framework.dSYM/Contents/Resources/DWARF/FlutterMacOS'
+];
+
 // Target types match Flutter's own artifact directory naming ('android-arm64' vs
 // 'android-arm64-release') so that the local cache layout mirrors upstream, and so
 // that the existing cache of debug libraries stays valid.
 const typeForMode = (platform: string, mode: Mode) =>
     mode === 'release' ? `${platform}-release` : platform;
 
+export type Platform = 'android' | 'ios' | 'macos';
+
 export function getFlutterTargets(
     flutterVersion: string,
     engineVersion: string,
-    modes: readonly Mode[] = ['debug', 'release']
+    modes: readonly Mode[] = ['debug', 'release'],
+    platforms: readonly Platform[] = ['android']
 ): Array<Target> {
-    return modes.flatMap((mode) =>
-        ANDROID_ARCHS[mode].map((arch): Target => ({
-            flutterVersion,
-            engineVersion,
-            type: typeForMode('android', mode),
-            mode,
-            url: `${SYMBOLS_BASE_URL}/${engineVersion}/android-${arch}${
-                mode === 'release' ? '-release' : ''
-            }/symbols.zip`,
-            libs: {
-                [arch]: ['libflutter.so']
-            }
-        }))
-    );
+    const targets: Target[] = [];
+    const base = { flutterVersion, engineVersion };
+
+    if (platforms.includes('android')) {
+        targets.push(...modes.flatMap((mode) =>
+            ANDROID_ARCHS[mode].map((arch): Target => ({
+                ...base,
+                type: typeForMode('android', mode),
+                mode,
+                url: `${SYMBOLS_BASE_URL}/${engineVersion}/android-${arch}${
+                    mode === 'release' ? '-release' : ''
+                }/symbols.zip`,
+                libs: {
+                    [arch]: ['libflutter.so']
+                }
+            }))
+        ));
+    }
+
+    // Apple platforms only ship an AOT engine for real devices, so there's no debug
+    // equivalent to cover here. We ignore the simulator builds throughout.
+    if (platforms.includes('ios') && modes.includes('release')) {
+        targets.push({
+            ...base,
+            type: 'ios-release',
+            mode: 'release',
+            url: `${SYMBOLS_BASE_URL}/${engineVersion}/ios-release/artifacts.zip`,
+            libs: { arm64: IOS_BINARIES },
+            symbolLibs: { arm64: IOS_SYMBOLS },
+            symbolUrl: `${SYMBOLS_BASE_URL}/${engineVersion}/ios-release/Flutter.dSYM.zip`,
+            sliceArch: 'arm64'
+        });
+    }
+
+    if (platforms.includes('macos') && modes.includes('release')) {
+        // One universal binary covers both architectures, so we take a slice per target.
+        targets.push(...(['arm64', 'x64'] as const).map((arch): Target => ({
+            ...base,
+            type: 'macos-release',
+            mode: 'release',
+            url: `${SYMBOLS_BASE_URL}/${engineVersion}/darwin-x64-release/framework.zip`,
+            libs: { [arch]: MACOS_BINARIES },
+            symbolLibs: { [arch]: MACOS_SYMBOLS },
+            sliceArch: arch
+        })));
+    }
+
+    return targets;
 }
 
-export async function getLibFiles(target: Target, targetArchs: Arch[]) {
-    const abortController = new AbortController();
+export interface LibFile {
+    code: Buffer,
+    // Only set for targets whose symbols live outside the shipped binary
+    symbols?: { [name: string]: number }
+}
 
-    const response = await makeRequest(target.url, {
-        signal: abortController.signal
-    });
+/**
+ * Prepares one downloaded binary for analysis: universal binaries are sliced down to the
+ * architecture we want, and ELF debug sections are dropped (they're ~88% of Flutter's
+ * Android libraries, and Radare2 is run with bin.dbginfo=false regardless).
+ */
+function prepareBinary(target: Target, raw: Buffer): Buffer {
+    if (isFatBinary(raw)) {
+        const sliced = sliceFatBinary(raw, target.sliceArch!);
+        if (!sliced) {
+            throw new Error(`No ${target.sliceArch} slice in ${target.type} binary`);
+        }
+        return sliced;
+    }
+    return target.sliceArch ? raw : stripDebugSections(raw);
+}
 
-    const zipStream = Readable.from(Buffer.from(await response.arrayBuffer()));
+/**
+ * Streams a zip, pulling out the first entry matching each set of candidate paths. Stops as
+ * soon as everything wanted has been found, so we don't download more of these very large
+ * archives than we have to.
+ */
+function extractFromZip(url: string, wanted: Array<{ key: string, paths: string[] }>) {
+    return (async () => {
+        const abortController = new AbortController();
 
-    return new Promise<{ [arch in Arch]?: Buffer }>((resolve, reject) => {
+        const response = await makeRequest(url, { signal: abortController.signal });
+        const zipStream = Readable.from(Buffer.from(await response.arrayBuffer()));
+
+        return new Promise<{ found: { [key: string]: Buffer }, files: string[] }>((resolve, reject) => {
+            const files: string[] = [];
+            const remaining = [...wanted];
+            const found: { [key: string]: Buffer } = {};
+
+            zipStream
+                .pipe(unzipper.Parse())
+                .on('entry', async (entry: unzipper.Entry) => {
+                    files.push(entry.path);
+
+                    const match = remaining.find(({ paths }) => paths.includes(entry.path));
+                    if (match) {
+                        remaining.splice(remaining.indexOf(match), 1);
+                        found[match.key] = await entry.buffer();
+                    } else {
+                        entry.autodrain();
+                    }
+
+                    if (remaining.length === 0) resolve({ found, files });
+                })
+                .on('error', reject)
+                .on('finish', () => resolve({ found, files }));
+        }).finally(() => {
+            // On error/success, stop streaming more body, we're done
+            abortController.abort();
+        });
+    })();
+}
+
+export async function getLibFiles(target: Target, targetArchs: Arch[], symbolNames: string[] = []) {
+    const symbolArchs = targetArchs.filter((arch) => target.symbolLibs?.[arch]);
+
+    const { found, files } = await extractFromZip(target.url, [
+        ...targetArchs.map((arch) => ({ key: `code:${arch}`, paths: target.libs[arch]! })),
+        ...symbolArchs.map((arch) => ({ key: `symbols:${arch}`, paths: target.symbolLibs![arch]! }))
+    ]);
+
+    // Before Flutter 3.27 the dSYM was published as its own archive rather than bundled
+    // into the xcframework, so fall back to that for older versions.
+    const missingSymbols = symbolArchs.filter((arch) => !found[`symbols:${arch}`]);
+    if (missingSymbols.length > 0 && target.symbolUrl) {
+        const fallback = await extractFromZip(target.symbolUrl, missingSymbols.map((arch) => ({
+            key: `symbols:${arch}`,
+            paths: STANDALONE_DSYM_PATHS
+        })));
+        Object.assign(found, fallback.found);
+    }
+
+    const result: { [arch in Arch]?: LibFile } = {};
+    const missing: string[] = [];
+
+    for (const arch of targetArchs) {
+        const code = found[`code:${arch}`];
+        if (!code) {
+            missing.push(`${arch} binary`);
+            continue;
+        }
+
+        result[arch] = { code: prepareBinary(target, code) };
+
+        if (symbolArchs.includes(arch)) {
+            const symbols = found[`symbols:${arch}`];
+            if (!symbols) {
+                missing.push(`${arch} symbols`);
+                continue;
+            }
+            // dSYMs run to hundreds of MB of DWARF we never read, so we take just the
+            // addresses we need and let the rest go.
+            result[arch]!.symbols = readSymbolAddresses(prepareBinary(target, symbols), symbolNames);
+        }
+    }
+
+    if (missing.length > 0) {
+        console.log(`Could not find ${missing} in the downloaded bundle. Available files:${files.join('\n')}`);
+        const error: Error & { missingSymbolsOnly?: boolean } = new Error(
+            `Could not find ${missing} for ${target.flutterVersion}:${target.engineVersion} on ${target.type}`
+        );
+        // Distinguishable so callers can treat 'this build ships no symbols' as a version
+        // we can't support, rather than as a download failure worth retrying.
+        error.missingSymbolsOnly = missing.every((m) => m.endsWith('symbols'));
+        throw error;
+    }
+
+    return result;
+}
+
+
+
+
+
+
+/*
+
+Subzip logic (maybe not required?)
+
+    let zipStream: Readable | undefined = Readable.from(Buffer.from(await response.arrayBuffer()));
+
+    try {
+        let subZips = target.subZip || [];
+
+        while (subZips.length > 0) {
+            const subZip = subZips.shift();
+            zipStream = await extractZip(zipStream!, subZip!);
+            if (!zipStream) {
+                throw new Error(
+                    `Could not find sub-zip ${subZip} in the downloaded bundle for ${target.flutterVersion}:${target.engineVersion} on ${target.type}/${target.arch}`
+                );
+            }
+        }
+
+        const libEntry = await extractZip(zipStream, target.libPath);
+        if (!libEntry) {
+            throw new Error(
+                `Could not find library file at ${target.libPath} for ${target.flutterVersion}:${target.engineVersion} on ${target.type}/${target.arch}`
+            );
+        }
+        return libEntry.buffer();
+    } finally {
+        // On error/success, stop streaming more body, we're done
+        abortController.abort();
+    }
+}
+
+function extractZip(zipStream: Readable, filename: string) {
+    return new Promise<unzipper.Entry | undefined>((resolve, reject) => {
         let files: string[] = [];
-
-        const remainingTargets = [...targetArchs];
-        const result: { [arch in Arch]?: Buffer } = {};
-
+        let done = false;
         zipStream
             .pipe(unzipper.Parse())
             .on('entry', async (entry: unzipper.Entry) => {
                 files.push(entry.path);
 
-                const archTarget = remainingTargets.find((arch) =>
-                    target.libs[arch]!.includes(entry.path)
-                );
-
-                if (archTarget) {
-                    remainingTargets.splice(remainingTargets.indexOf(archTarget), 1);
-                    result[archTarget] = stripDebugSections(await entry.buffer());
+                if (entry.path === filename) {
+                    done = true;
+                    resolve(entry);
                 } else {
                     entry.autodrain();
-                }
-                if (remainingTargets.length === 0) {
-                    resolve(result);
                 }
             })
             .on('error', reject)
             .on('finish', () => {
-                if (remainingTargets.length === 0) return;
-
-                console.log(`Could not find ${remainingTargets} in the downloaded bundle. Available files:${files.join('\n')}`);
-                reject(
-                    new Error(`Could not find ${remainingTargets} for ${target.flutterVersion}:${target.engineVersion} on ${target.type}`)
-                );
+                if (done) return;
+                else {
+                    console.log(`Files were: ${files.join('\n')}`);
+                    resolve(undefined);
+                }
             });
-    }).finally(() => {
-        // On error/success, stop streaming more body, we're done
-        abortController.abort();
-    });
+        });
 }
+
+ */
